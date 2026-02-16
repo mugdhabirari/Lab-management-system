@@ -1,0 +1,16 @@
+{$APP_DOMAIN} {
+  encode gzip zstd
+
+  # Frontend static files
+  root * {$FRONTEND_DIST}
+  file_server
+
+  # Backend REST API
+  reverse_proxy /api/* 127.0.0.1:3000
+
+  # Socket.IO (WebSocket + polling fallback)
+  reverse_proxy /socket.io/* 127.0.0.1:3000
+
+  # SPA fallback
+  try_files {path} /index.html
+}
