@@ -12,6 +12,14 @@ const ISALogin = ({ onLogin, onBack }) => {
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
+    const API_BASE = import.meta.env.VITE_API_BASE_URL;
+
+    if (!API_BASE) {
+      alert('VITE_API_BASE_URL is missing in Vercel env vars');
+      return;
+    }
+
+    console.log('API_BASE =', API_BASE);
     setLoading(true);
 
     try {
