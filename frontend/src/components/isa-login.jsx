@@ -4,7 +4,7 @@ import { ArrowLeft, LogIn, AlertCircle } from 'lucide-react';
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 
 const ISALogin = ({ onLogin, onBack }) => {
-  const [email, setEmail] = useState('');
+  const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -20,14 +20,18 @@ const ISALogin = ({ onLogin, onBack }) => {
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ email, password }),
+        body: JSON.stringify({ identifier, password }),
       });
 
       const data = await response.json();
 
       if (!response.ok) {
         setError(data.error || 'Login failed');
-        setLoading(false);
+        return;
+      }
+
+      if (!data?.token || !data?.isa) {
+        setError('Login response was invalid. Please contact admin.');
         return;
       }
 
@@ -38,6 +42,7 @@ const ISALogin = ({ onLogin, onBack }) => {
       onLogin(data.isa);
     } catch (err) {
       setError('Unable to connect to server. Please try again.');
+    } finally {
       setLoading(false);
     }
   };
@@ -77,14 +82,14 @@ const ISALogin = ({ onLogin, onBack }) => {
           <form onSubmit={handleSubmit} className="space-y-6">
             <div>
               <label className="block text-sm font-medium text-gray-700 mb-2">
-                Email Address
+                Full Name
               </label>
               <input
-                type="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                type="text"
+                value={identifier}
+                onChange={(e) => setIdentifier(e.target.value)}
                 required
-                placeholder="alice@university.edu"
+                placeholder="Enter your full name"
                 className="w-full px-4 py-3 border border-gray-300 rounded-lg focus:ring-2 focus:ring-purple-500 focus:border-transparent"
               />
             </div>
@@ -122,13 +127,10 @@ const ISALogin = ({ onLogin, onBack }) => {
             </button>
           </form>
 
-          {/* Demo Credentials */}
           <div className="mt-6 bg-blue-50 border border-blue-200 rounded-lg p-4">
-            <p className="text-sm font-medium text-blue-800 mb-2">Demo Credentials:</p>
-            <div className="text-sm text-blue-700 space-y-1">
-              <p><strong>Email:</strong> alice@university.edu</p>
-              <p><strong>Password:</strong> password123</p>
-            </div>
+            <p className="text-sm text-blue-700">
+              Use your assigned full name and student ID password.
+            </p>
           </div>
         </div>
       </div>

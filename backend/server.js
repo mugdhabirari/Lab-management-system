@@ -822,10 +822,18 @@ app.get('/api', (req, res) => {
 });
 
 app.post('/api/auth/login', async (req, res) => {
-  const { email, password } = req.body;
-  console.log('🔐 Login attempt:', email);
-  
-  db.get('SELECT * FROM isas WHERE email = ? AND is_active = 1', [email], async (err, isa) => {
+  const { identifier, email, password } = req.body;
+  const loginId = (identifier || email || '').trim();
+  console.log('🔐 Login attempt:', loginId);
+
+  if (!loginId || !password) {
+    return res.status(400).json({ error: 'Username and password are required' });
+  }
+
+  db.get(
+    'SELECT * FROM isas WHERE (LOWER(email) = LOWER(?) OR LOWER(name) = LOWER(?)) AND is_active = 1',
+    [loginId, loginId],
+    async (err, isa) => {
     if (err || !isa) {
       return res.status(401).json({ error: 'Invalid credentials' });
     }
