@@ -849,6 +849,14 @@ app.get('/api', (req, res) => {
   res.json({ ok: true, message: 'API running' });
 });
 
+app.get('/', (req, res) => {
+  res.status(200).send('ok');
+});
+
+app.get('/health', (req, res) => {
+  res.status(200).send('ok');
+});
+
 app.post('/api/auth/login', async (req, res) => {
   const { identifier, email, password } = req.body;
   const loginId = (identifier || email || '').trim();
