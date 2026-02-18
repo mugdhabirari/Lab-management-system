@@ -5,4 +5,9 @@ frontend/node_modules/
 dist
 build
 lab_queue.db
+backend/lab_queue.db
+backend/lab_queue.db-wal
+backend/lab_queue.db-shm
+*.db-wal
+*.db-shm
 *.log
