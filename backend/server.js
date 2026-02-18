@@ -10,16 +10,44 @@ const { createDb } = require('./db');
 
 const app = express();
 const server = http.createServer(app);
+
+function normalizeOrigin(origin) {
+  return (origin || '').trim().replace(/\/$/, '');
+}
+
+const allowedOrigins = [
+  ...(process.env.CLIENT_URL ? [process.env.CLIENT_URL] : []),
+  ...(process.env.CLIENT_URLS ? process.env.CLIENT_URLS.split(',') : [])
+]
+  .map(normalizeOrigin)
+  .filter(Boolean);
+
+const corsOptions = {
+  origin: (origin, callback) => {
+    // Allow non-browser requests (curl, health checks, server-to-server)
+    if (!origin) return callback(null, true);
+
+    if (allowedOrigins.length === 0) {
+      // Keep local development usable if env vars are missing
+      return callback(null, true);
+    }
+
+    const normalized = normalizeOrigin(origin);
+    if (allowedOrigins.includes(normalized)) {
+      return callback(null, true);
+    }
+
+    console.warn(`Blocked CORS origin: ${origin}`);
+    return callback(new Error('Not allowed by CORS'));
+  },
+  methods: ['GET', 'POST', 'PATCH']
+};
+
 const io = new Server(server, {
-  cors: {
-    origin: process.env.CLIENT_URL || 'http://localhost:5173',
-    methods: ['GET', 'POST', 'PATCH']
-  }
+  cors: corsOptions
 });
 
-app.use(cors({
-  origin: process.env.CLIENT_URL || 'http://localhost:5173'
-}));
+app.use(cors(corsOptions));
 app.use(express.json());
 
 const db = createDb();

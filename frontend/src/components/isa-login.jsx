@@ -13,13 +13,14 @@ const ISALogin = ({ onLogin, onBack }) => {
     e.preventDefault();
     setError('');
     const API_BASE = import.meta.env.VITE_API_BASE_URL;
+    const isDev = import.meta.env.DEV;
 
-    if (!API_BASE) {
+    if (!API_BASE && !isDev) {
       alert('VITE_API_BASE_URL is missing in Vercel env vars');
       return;
     }
 
-    console.log('API_BASE =', API_BASE);
+    console.log('API_BASE =', API_BASE || '(dev proxy)');
     setLoading(true);
 
     try {
