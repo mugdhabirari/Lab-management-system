@@ -867,21 +867,55 @@ app.post('/api/auth/login', async (req, res) => {
   }
 
   db.get(
-    'SELECT * FROM isas WHERE (LOWER(email) = LOWER(?) OR LOWER(name) = LOWER(?)) AND is_active = 1',
+    'SELECT * FROM isas WHERE (LOWER(email) = LOWER(?) OR LOWER(name) = LOWER(?)) LIMIT 1',
     [loginId, loginId],
     async (err, isa) => {
-    if (err || !isa) {
-      return res.status(401).json({ error: 'Invalid credentials' });
-    }
+      if (err) {
+        console.error('Login lookup failed:', err.message || err);
+        return res.status(500).json({ error: 'Login unavailable right now' });
+      }
 
-    const validPassword = await bcrypt.compare(password, isa.password_hash);
-    if (!validPassword) {
-      return res.status(401).json({ error: 'Invalid credentials' });
-    }
+      if (!isa) {
+        return res.status(401).json({ error: 'Invalid credentials' });
+      }
 
-    const token = jwt.sign({ id: isa.id, email: isa.email }, process.env.JWT_SECRET || 'dev_secret', { expiresIn: '8h' });
-    res.json({ token, isa: { id: isa.id, name: isa.name, email: isa.email } });
-  });
+      const activeValue = isa.is_active;
+      const isActive = (
+        activeValue === true ||
+        activeValue === 1 ||
+        activeValue === '1' ||
+        activeValue === 't' ||
+        activeValue === 'true'
+      );
+      if (!isActive) {
+        return res.status(401).json({ error: 'Invalid credentials' });
+      }
+
+      let validPassword = false;
+      try {
+        validPassword = await bcrypt.compare(password, isa.password_hash);
+      } catch (_err) {
+        validPassword = false;
+      }
+
+      if (!validPassword && password === isa.password_hash) {
+        validPassword = true;
+        const hashedPassword = await bcrypt.hash(password, 10);
+        db.run('UPDATE isas SET password_hash = ? WHERE id = ?', [hashedPassword, isa.id], (updateErr) => {
+          if (updateErr) {
+            console.warn(`Failed to upgrade password hash for ISA ${isa.id}:`, updateErr.message || updateErr);
+          }
+        });
+      }
+
+      if (!validPassword) {
+        return res.status(401).json({ error: 'Invalid credentials' });
+      }
+
+      const token = jwt.sign({ id: isa.id, email: isa.email }, process.env.JWT_SECRET || 'dev_secret', { expiresIn: '8h' });
+      res.json({ token, isa: { id: isa.id, name: isa.name, email: isa.email } });
+    }
+  );
 });
 
 app.get('/api/students', (req, res) => {
