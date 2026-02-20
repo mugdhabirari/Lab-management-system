@@ -860,14 +860,15 @@ app.get('/health', (req, res) => {
 app.post('/api/auth/login', async (req, res) => {
   const { identifier, email, password } = req.body;
   const loginId = (identifier || email || '').trim();
+  const loginPassword = (password || '').trim();
   console.log('🔐 Login attempt:', loginId);
 
-  if (!loginId || !password) {
+  if (!loginId || !loginPassword) {
     return res.status(400).json({ error: 'Username and password are required' });
   }
 
   db.get(
-    'SELECT * FROM isas WHERE (LOWER(email) = LOWER(?) OR LOWER(name) = LOWER(?)) LIMIT 1',
+    'SELECT * FROM isas WHERE (LOWER(TRIM(email)) = LOWER(?) OR LOWER(TRIM(name)) = LOWER(?)) LIMIT 1',
     [loginId, loginId],
     async (err, isa) => {
       if (err) {
@@ -876,6 +877,7 @@ app.post('/api/auth/login', async (req, res) => {
       }
 
       if (!isa) {
+        console.warn(`Login failed: user not found for identifier "${loginId}"`);
         return res.status(401).json({ error: 'Invalid credentials' });
       }
 
@@ -888,19 +890,20 @@ app.post('/api/auth/login', async (req, res) => {
         activeValue === 'true'
       );
       if (!isActive) {
+        console.warn(`Login failed: ISA ${isa.id} is inactive`);
         return res.status(401).json({ error: 'Invalid credentials' });
       }
 
       let validPassword = false;
       try {
-        validPassword = await bcrypt.compare(password, isa.password_hash);
+        validPassword = await bcrypt.compare(loginPassword, isa.password_hash);
       } catch (_err) {
         validPassword = false;
       }
 
-      if (!validPassword && password === isa.password_hash) {
+      if (!validPassword && loginPassword === isa.password_hash) {
         validPassword = true;
-        const hashedPassword = await bcrypt.hash(password, 10);
+        const hashedPassword = await bcrypt.hash(loginPassword, 10);
         db.run('UPDATE isas SET password_hash = ? WHERE id = ?', [hashedPassword, isa.id], (updateErr) => {
           if (updateErr) {
             console.warn(`Failed to upgrade password hash for ISA ${isa.id}:`, updateErr.message || updateErr);
@@ -909,6 +912,7 @@ app.post('/api/auth/login', async (req, res) => {
       }
 
       if (!validPassword) {
+        console.warn(`Login failed: password mismatch for ISA ${isa.id}`);
         return res.status(401).json({ error: 'Invalid credentials' });
       }
 
