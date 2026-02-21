@@ -943,7 +943,7 @@ app.get('/api/students', (req, res) => {
 });
 
 app.get('/api/lab-sessions', (req, res) => {
-  db.all('SELECT * FROM lab_sessions WHERE status = "active" ORDER BY lab_number ASC', (err, sessions) => {
+  db.all("SELECT * FROM lab_sessions WHERE status = 'active' ORDER BY lab_number ASC", (err, sessions) => {
     if (err) return res.status(500).json({ error: err.message });
     res.json({ sessions });
   });
@@ -951,7 +951,7 @@ app.get('/api/lab-sessions', (req, res) => {
 
 app.get('/api/lab-sessions/open', (req, res) => {
   db.get(
-    'SELECT * FROM lab_sessions WHERE status = "active" AND is_open = 1 ORDER BY lab_number ASC LIMIT 1',
+    "SELECT * FROM lab_sessions WHERE status = 'active' AND is_open = 1 ORDER BY lab_number ASC LIMIT 1",
     (err, session) => {
       if (err) return res.status(500).json({ error: err.message });
 
@@ -961,7 +961,7 @@ app.get('/api/lab-sessions/open', (req, res) => {
       }
 
       db.get(
-        'SELECT * FROM lab_sessions WHERE status = "active" ORDER BY lab_number ASC LIMIT 1',
+        "SELECT * FROM lab_sessions WHERE status = 'active' ORDER BY lab_number ASC LIMIT 1",
         (fallbackErr, fallbackSession) => {
           if (fallbackErr) return res.status(500).json({ error: fallbackErr.message });
           if (!fallbackSession) return res.json({ session: null });
@@ -988,11 +988,11 @@ app.post('/api/lab-sessions/open', (req, res) => {
   }
 
   db.serialize(() => {
-    db.run('UPDATE lab_sessions SET is_open = 0 WHERE status = "active"', (clearErr) => {
+    db.run("UPDATE lab_sessions SET is_open = 0 WHERE status = 'active'", (clearErr) => {
       if (clearErr) return res.status(500).json({ error: clearErr.message });
 
       db.run(
-        'UPDATE lab_sessions SET is_open = 1 WHERE id = ? AND status = "active"',
+        "UPDATE lab_sessions SET is_open = 1 WHERE id = ? AND status = 'active'",
         [labSessionId],
         (setErr) => {
           if (setErr) return res.status(500).json({ error: setErr.message });
