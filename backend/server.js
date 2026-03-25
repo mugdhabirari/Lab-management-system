@@ -489,9 +489,9 @@ async function enqueueStudentPostgres(studentId, labSessionId, queueType) {
     const existingResult = await dbQueryAsync(
       `SELECT id
        FROM queue_items
-       WHERE student_id = $1
-         AND lab_session_id = $2
-         AND queue_type = $3
+       WHERE student_id = $1::integer
+         AND lab_session_id = $2::integer
+         AND queue_type = $3::varchar
          AND status IN ('waiting', 'called')
        LIMIT 1`,
       [studentId, labSessionId, queueType]
@@ -503,9 +503,9 @@ async function enqueueStudentPostgres(studentId, labSessionId, queueType) {
 
     const insertResult = await dbQueryAsync(
       `INSERT INTO queue_items (student_id, lab_session_id, queue_type, status, token_number, joined_at)
-       SELECT $1, $2, $3, 'waiting', COALESCE(MAX(token_number), 0) + 1, CURRENT_TIMESTAMP
+       SELECT $1::integer, $2::integer, $3::varchar, 'waiting', COALESCE(MAX(token_number), 0) + 1, CURRENT_TIMESTAMP
        FROM queue_items
-       WHERE lab_session_id = $2 AND queue_type = $3
+       WHERE lab_session_id = $2::integer AND queue_type = $3::varchar
        RETURNING id, token_number`,
       [studentId, labSessionId, queueType]
     );
@@ -519,8 +519,8 @@ async function callNextStudentPostgres(labSessionId, queueType, isaId) {
     `WITH next_item AS (
        SELECT id
        FROM queue_items
-       WHERE lab_session_id = $1
-         AND queue_type = $2
+       WHERE lab_session_id = $1::integer
+         AND queue_type = $2::varchar
          AND status = 'waiting'
        ORDER BY joined_at ASC
        LIMIT 1
@@ -530,7 +530,7 @@ async function callNextStudentPostgres(labSessionId, queueType, isaId) {
        UPDATE queue_items qi
        SET status = 'called',
            called_at = CURRENT_TIMESTAMP,
-           isa_id = $3
+           isa_id = $3::integer
        FROM next_item
        WHERE qi.id = next_item.id
        RETURNING qi.id, qi.student_id
@@ -550,10 +550,10 @@ async function callSelectedStudentPostgres(queueItemId, labSessionId, queueType,
        UPDATE queue_items
        SET status = 'called',
            called_at = CURRENT_TIMESTAMP,
-           isa_id = $4
-       WHERE id = $1
-         AND lab_session_id = $2
-         AND queue_type = $3
+           isa_id = $4::integer
+       WHERE id = $1::integer
+         AND lab_session_id = $2::integer
+         AND queue_type = $3::varchar
          AND status = 'waiting'
        RETURNING id, student_id
      )
@@ -575,11 +575,11 @@ async function markStudentPostgres(queueItemId, labSessionId, queueType, isaId, 
   return withPgTransaction(async () => {
     const updateResult = await dbQueryAsync(
       `UPDATE queue_items
-       SET status = $4,
+       SET status = $4::varchar,
            completed_at = CURRENT_TIMESTAMP
-       WHERE id = $1
-         AND queue_type = $2
-         AND lab_session_id = $3
+       WHERE id = $1::integer
+         AND queue_type = $2::varchar
+         AND lab_session_id = $3::integer
          AND status = 'called'
        RETURNING id, student_id, lab_session_id`,
       [queueItemId, queueType, labSessionId, status]
@@ -594,16 +594,16 @@ async function markStudentPostgres(queueItemId, labSessionId, queueType, isaId, 
       await dbQueryAsync(
         `UPDATE attendance_records
          SET checked_in_at = CURRENT_TIMESTAMP,
-             checked_in_by = $1,
+             checked_in_by = $1::integer,
              admission_status = 'admitted'
-         WHERE student_id = $2 AND lab_session_id = $3`,
+         WHERE student_id = $2::integer AND lab_session_id = $3::integer`,
         [isaId, queueItem.student_id, queueItem.lab_session_id]
       );
 
       const attendanceExists = await dbQueryAsync(
         `SELECT id
          FROM attendance_records
-         WHERE student_id = $1 AND lab_session_id = $2
+         WHERE student_id = $1::integer AND lab_session_id = $2::integer
          LIMIT 1`,
         [queueItem.student_id, queueItem.lab_session_id]
       );
@@ -613,7 +613,7 @@ async function markStudentPostgres(queueItemId, labSessionId, queueType, isaId, 
           `INSERT INTO attendance_records (
             student_id, lab_session_id, checked_in_at, checked_in_by, admission_status
           )
-          VALUES ($1, $2, CURRENT_TIMESTAMP, $3, 'admitted')`,
+          VALUES ($1::integer, $2::integer, CURRENT_TIMESTAMP, $3::integer, 'admitted')`,
           [queueItem.student_id, queueItem.lab_session_id, isaId]
         );
       }
@@ -625,26 +625,26 @@ async function markStudentPostgres(queueItemId, labSessionId, queueType, isaId, 
 
       await dbQueryAsync(
         `INSERT INTO queue_items (student_id, lab_session_id, queue_type, status, token_number, joined_at)
-         SELECT $1, $2, 'labbook', 'waiting', COALESCE(MAX(token_number), 0) + 1, CURRENT_TIMESTAMP
+         SELECT $1::integer, $2::integer, 'labbook', 'waiting', COALESCE(MAX(token_number), 0) + 1, CURRENT_TIMESTAMP
          FROM queue_items
-         WHERE lab_session_id = $2 AND queue_type = 'labbook'`,
+         WHERE lab_session_id = $2::integer AND queue_type = 'labbook'`,
         [queueItem.student_id, queueItem.lab_session_id]
       );
     } else if (queueType === 'labbook' && (action === 'present' || action === 'labbook_checked')) {
       await dbQueryAsync(
         `UPDATE attendance_records
          SET labbook_checked_at = CURRENT_TIMESTAMP,
-             labbook_checked_by = $1,
+             labbook_checked_by = $1::integer,
              check_status = 'checked',
              marks = 5
-         WHERE student_id = $2 AND lab_session_id = $3`,
+         WHERE student_id = $2::integer AND lab_session_id = $3::integer`,
         [isaId, queueItem.student_id, queueItem.lab_session_id]
       );
 
       const attendanceExists = await dbQueryAsync(
         `SELECT id
          FROM attendance_records
-         WHERE student_id = $1 AND lab_session_id = $2
+         WHERE student_id = $1::integer AND lab_session_id = $2::integer
          LIMIT 1`,
         [queueItem.student_id, queueItem.lab_session_id]
       );
@@ -662,7 +662,7 @@ async function markStudentPostgres(queueItemId, labSessionId, queueType, isaId, 
             check_status,
             marks
           )
-          VALUES ($1, $2, CURRENT_TIMESTAMP, $3, CURRENT_TIMESTAMP, $3, 'admitted', 'checked', 5)`,
+          VALUES ($1::integer, $2::integer, CURRENT_TIMESTAMP, $3::integer, CURRENT_TIMESTAMP, $3::integer, 'admitted', 'checked', 5)`,
           [queueItem.student_id, queueItem.lab_session_id, isaId]
         );
       }
