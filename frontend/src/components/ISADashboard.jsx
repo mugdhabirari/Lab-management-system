@@ -79,7 +79,8 @@ const ISADashboard = ({ isaUser, onLogout }) => {
       if (data.queueType === 'labbook') {
         setNowServingLabbook({
           studentName: data.studentName || data.studentInitials,
-          queueItemId: data.queueItemId
+          queueItemId: data.queueItemId,
+          isaName: data.isaName || null
         });
       }
     });
@@ -472,6 +473,11 @@ const ISADashboard = ({ isaUser, onLogout }) => {
                       <div className="text-2xl font-bold text-gray-800 flex items-center gap-2">
                         {nowServingLabbook.studentName}
                       </div>
+                      {nowServingLabbook.isaName && (
+                        <div className="text-sm text-gray-600 mt-1">
+                          Called by {nowServingLabbook.isaName}
+                        </div>
+                      )}
                     </div>
                     <Bell className="text-purple-600 animate-pulse" size={24} />
                   </div>

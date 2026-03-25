@@ -65,8 +65,10 @@ const StudentKiosk = ({ onBackHome }) => {
     newSocket.on('queue:now_serving', (data) => {
       if (data.labSessionId !== selectedLabSession) return;
       if (data.queueType === 'labbook') {
-        const displayName = data.studentName || data.studentInitials;
-        setNowServing(displayName);
+        setNowServing({
+          studentName: data.studentName || data.studentInitials,
+          isaName: data.isaName || null
+        });
       }
     });
 
@@ -174,7 +176,10 @@ const StudentKiosk = ({ onBackHome }) => {
             {nowServing && (
               <div className="bg-purple-50 rounded-lg p-3 mt-3 border border-purple-200">
                 <div className="text-sm text-gray-600">Now Serving:</div>
-                <div className="text-xl font-bold text-purple-700">{nowServing}</div>
+                <div className="text-xl font-bold text-purple-700">{nowServing.studentName}</div>
+                {nowServing.isaName && (
+                  <div className="text-sm text-gray-600 mt-1">Called by {nowServing.isaName}</div>
+                )}
               </div>
             )}
           </div>

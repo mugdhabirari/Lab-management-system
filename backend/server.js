@@ -535,9 +535,10 @@ async function callNextStudentPostgres(labSessionId, queueType, isaId) {
        WHERE qi.id = next_item.id
        RETURNING qi.id, qi.student_id
      )
-     SELECT updated.id, updated.student_id, s.name
+     SELECT updated.id, updated.student_id, s.name, i.name AS isa_name
      FROM updated
-     JOIN students s ON s.id = updated.student_id`,
+     JOIN students s ON s.id = updated.student_id
+     LEFT JOIN isas i ON i.id = $3::integer`,
     [labSessionId, queueType, isaId]
   );
 
@@ -557,13 +558,24 @@ async function callSelectedStudentPostgres(queueItemId, labSessionId, queueType,
          AND status = 'waiting'
        RETURNING id, student_id
      )
-     SELECT updated.id, updated.student_id, s.name
+     SELECT updated.id, updated.student_id, s.name, i.name AS isa_name
      FROM updated
-     JOIN students s ON s.id = updated.student_id`,
+     JOIN students s ON s.id = updated.student_id
+     LEFT JOIN isas i ON i.id = $4::integer`,
     [queueItemId, labSessionId, queueType, isaId]
   );
 
   return result.rows[0] || null;
+}
+
+function getIsaNameById(isaId, callback) {
+  db.get('SELECT name FROM isas WHERE id = ? LIMIT 1', [isaId], (err, isa) => {
+    if (err) {
+      callback(err);
+      return;
+    }
+    callback(null, isa?.name || null);
+  });
 }
 
 async function markStudentPostgres(queueItemId, labSessionId, queueType, isaId, action) {
@@ -1008,7 +1020,8 @@ io.on('connection', (socket) => {
             queueType,
             studentName: nextStudent.name,
             studentInitials,
-            queueItemId: nextStudent.id
+            queueItemId: nextStudent.id,
+            isaName: nextStudent.isa_name || null
           });
 
           broadcastQueueUpdate(labSessionId, queueType);
@@ -1042,15 +1055,22 @@ io.on('connection', (socket) => {
 
           console.log(`✅ Called: ${nextStudent.studentInitials}`);
 
-          io.to(`lab-${labSessionId}`).emit('queue:now_serving', {
-            labSessionId,
-            queueType,
-            studentName: nextStudent.name,
-            studentInitials: nextStudent.studentInitials,
-            queueItemId: nextStudent.id
-          });
+          getIsaNameById(isaId, (isaErr, isaName) => {
+            if (isaErr) {
+              console.error('Failed to load ISA name:', isaErr);
+            }
 
-          broadcastQueueUpdate(labSessionId, queueType);
+            io.to(`lab-${labSessionId}`).emit('queue:now_serving', {
+              labSessionId,
+              queueType,
+              studentName: nextStudent.name,
+              studentInitials: nextStudent.studentInitials,
+              queueItemId: nextStudent.id,
+              isaName: isaName || null
+            });
+
+            broadcastQueueUpdate(labSessionId, queueType);
+          });
         }
       );
     }, ['waiting']);
@@ -1084,7 +1104,8 @@ io.on('connection', (socket) => {
             queueType,
             studentName: queueItem.name,
             studentInitials,
-            queueItemId: queueItem.id
+            queueItemId: queueItem.id,
+            isaName: queueItem.isa_name || null
           });
 
           broadcastQueueUpdate(labSessionId, queueType);
@@ -1129,15 +1150,22 @@ io.on('connection', (socket) => {
 
             console.log(`Called selected: ${studentInitials}`);
 
-            io.to(`lab-${labSessionId}`).emit('queue:now_serving', {
-              labSessionId,
-              queueType,
-              studentName,
-              studentInitials,
-              queueItemId: queueItem.id
-            });
+            getIsaNameById(isaId, (isaErr, isaName) => {
+              if (isaErr) {
+                console.error('Failed to load ISA name:', isaErr);
+              }
 
-            broadcastQueueUpdate(labSessionId, queueType);
+              io.to(`lab-${labSessionId}`).emit('queue:now_serving', {
+                labSessionId,
+                queueType,
+                studentName,
+                studentInitials,
+                queueItemId: queueItem.id,
+                isaName: isaName || null
+              });
+
+              broadcastQueueUpdate(labSessionId, queueType);
+            });
           }
         );
       }
