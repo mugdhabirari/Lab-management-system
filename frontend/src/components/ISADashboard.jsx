@@ -91,6 +91,7 @@ const ISADashboard = ({ isaUser, onLogout }) => {
           is_open: session.id === data.labSessionId ? 1 : 0
         }))
       );
+      setActiveLab(data.labSessionId);
     });
 
     newSocket.on('error', (data) => {
