@@ -12,7 +12,7 @@ const SOCKET_URL = (
 const ISADashboard = ({ isaUser, onLogout }) => {
   const [socket, setSocket] = useState(null);
   const [connected, setConnected] = useState(false);
-  const [activeLab, setActiveLab] = useState(1);
+  const [activeLab, setActiveLab] = useState(null);
   const [labSessions, setLabSessions] = useState([]);
   const [labbookQueue, setLabbookQueue] = useState([]);
   const [labbookStats, setLabbookStats] = useState({ queueLength: 0 });
@@ -24,6 +24,15 @@ const ISADashboard = ({ isaUser, onLogout }) => {
   const [updatingOpenLab, setUpdatingOpenLab] = useState(false);
 
   const activeLabRef = useRef(activeLab);
+  const getAuthToken = () => localStorage.getItem('isa_token') || '';
+
+  const getAuthHeaders = (includeJson = false) => {
+    const token = getAuthToken();
+    const headers = {};
+    if (includeJson) headers['Content-Type'] = 'application/json';
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return headers;
+  };
   useEffect(() => {
     activeLabRef.current = activeLab;
   }, [activeLab]);
@@ -31,6 +40,7 @@ const ISADashboard = ({ isaUser, onLogout }) => {
   useEffect(() => {
     console.log('Initializing socket connection...');
     const newSocket = io(SOCKET_URL, {
+      auth: { token: getAuthToken() },
       transports: ['websocket', 'polling'],
       reconnection: true,
       reconnectionDelay: 1000,
@@ -49,6 +59,10 @@ const ISADashboard = ({ isaUser, onLogout }) => {
 
     newSocket.on('connect_error', (error) => {
       console.error('❌ Connection error:', error);
+      if (error?.message?.toLowerCase().includes('unauthorized')) {
+        alert('Session expired. Please login again.');
+        onLogout();
+      }
       setConnected(false);
     });
 
@@ -79,6 +93,12 @@ const ISADashboard = ({ isaUser, onLogout }) => {
       );
     });
 
+    newSocket.on('error', (data) => {
+      if (data?.message) {
+        alert(data.message);
+      }
+    });
+
     setSocket(newSocket);
 
     return () => {
@@ -100,9 +120,11 @@ const ISADashboard = ({ isaUser, onLogout }) => {
     fetch(`${API_BASE_URL}/api/lab-sessions`)
       .then(res => res.json())
       .then(data => {
-        setLabSessions(data.sessions || []);
-        if ((!activeLab || activeLab === 0) && data.sessions?.length) {
-          setActiveLab(data.sessions[0].id);
+        const sessions = data.sessions || [];
+        setLabSessions(sessions);
+        if (!activeLab && sessions.length) {
+          const openSession = sessions.find((session) => session.is_open === 1);
+          setActiveLab((openSession || sessions[0]).id);
         }
       })
       .catch(err => console.error('Error fetching sessions:', err));
@@ -115,8 +137,17 @@ const ISADashboard = ({ isaUser, onLogout }) => {
   }, [viewMode, activeLab]);
 
   const fetchPointsSummary = () => {
-    fetch(`${API_BASE_URL}/api/points-summary`)
-      .then(res => res.json())
+    fetch(`${API_BASE_URL}/api/points-summary`, {
+      headers: getAuthHeaders()
+    })
+      .then(res => {
+        if (res.status === 401) {
+          alert('Session expired. Please login again.');
+          onLogout();
+          throw new Error('Unauthorized');
+        }
+        return res.json();
+      })
       .then(data => {
         setPointsSummary(data.summary || []);
       })
@@ -131,8 +162,7 @@ const ISADashboard = ({ isaUser, onLogout }) => {
     console.log('Calling next student: labbook');
     socket.emit('queue:call_next', {
       labSessionId: activeLab,
-      queueType: 'labbook',
-      isaId: isaUser.id
+      queueType: 'labbook'
     });
   };
 
@@ -150,7 +180,6 @@ const ISADashboard = ({ isaUser, onLogout }) => {
     socket.emit('queue:call_student', {
       labSessionId: activeLab,
       queueType: 'labbook',
-      isaId: isaUser.id,
       queueItemId: selectedQueueItemId
     });
 
@@ -172,8 +201,7 @@ const ISADashboard = ({ isaUser, onLogout }) => {
       queueType: 'labbook',
       queueItemId: nowServingLabbook.queueItemId,
       labSessionId: activeLab,
-      action,
-      isaId: isaUser.id
+      action
     });
 
     setNowServingLabbook(null);
@@ -183,9 +211,18 @@ const ISADashboard = ({ isaUser, onLogout }) => {
     try {
       const response = await fetch(`${API_BASE_URL}/api/attendance/export`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders(true),
         body: JSON.stringify({ labSessionId: activeLab })
       });
+      if (response.status === 401) {
+        alert('Session expired. Please login again.');
+        onLogout();
+        return;
+      }
+      if (!response.ok) {
+        alert('Failed to export attendance');
+        return;
+      }
 
       const blob = await response.blob();
       const url = window.URL.createObjectURL(blob);
@@ -210,10 +247,15 @@ const ISADashboard = ({ isaUser, onLogout }) => {
     try {
       const response = await fetch(`${API_BASE_URL}/api/lab-sessions/open`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders(true),
         body: JSON.stringify({ labSessionId: activeLab })
       });
 
+      if (response.status === 401) {
+        alert('Session expired. Please login again.');
+        onLogout();
+        return;
+      }
       if (!response.ok) {
         alert('Failed to update open lab.');
         return;
@@ -248,10 +290,15 @@ const ISADashboard = ({ isaUser, onLogout }) => {
 
       const response = await fetch(endpoint, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders(true),
         body: JSON.stringify(body)
       });
 
+      if (response.status === 401) {
+        alert('Session expired. Please login again.');
+        onLogout();
+        return;
+      }
       if (!response.ok) {
         alert('Failed to update marks');
         return;
@@ -272,10 +319,15 @@ const ISADashboard = ({ isaUser, onLogout }) => {
     try {
       const response = await fetch(endpoint, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders(true),
         body: JSON.stringify({ studentId, marks: safeMarks })
       });
 
+      if (response.status === 401) {
+        alert('Session expired. Please login again.');
+        onLogout();
+        return;
+      }
       if (!response.ok) {
         alert('Failed to update marks');
         return;
