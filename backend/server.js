@@ -10,6 +10,15 @@ const { createDb } = require('./db');
 
 const app = express();
 const server = http.createServer(app);
+const isProduction = process.env.NODE_ENV === 'production';
+const jwtSecret = process.env.JWT_SECRET;
+
+if (isProduction && !jwtSecret) {
+  throw new Error('JWT_SECRET is required in production');
+}
+if (!isProduction && !jwtSecret) {
+  console.warn('JWT_SECRET is not set. Using development fallback secret.');
+}
 
 function normalizeOrigin(origin) {
   return (origin || '').trim().replace(/\/$/, '');
@@ -28,6 +37,10 @@ const corsOptions = {
     if (!origin) return callback(null, true);
 
     if (allowedOrigins.length === 0) {
+      if (isProduction) {
+        console.warn(`Blocked CORS origin (no allowlist configured): ${origin}`);
+        return callback(new Error('Not allowed by CORS'));
+      }
       // Keep local development usable if env vars are missing
       return callback(null, true);
     }
@@ -40,15 +53,97 @@ const corsOptions = {
     console.warn(`Blocked CORS origin: ${origin}`);
     return callback(new Error('Not allowed by CORS'));
   },
-  methods: ['GET', 'POST', 'PATCH']
+  methods: ['GET', 'POST', 'PATCH', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization']
 };
 
 const io = new Server(server, {
   cors: corsOptions
 });
 
+const socketActionHits = new Map();
+
+function socketActionAllowed(socket, action, max = 30, windowMs = 60 * 1000) {
+  const now = Date.now();
+  const key = `${socket.id}:${action}`;
+  const entry = socketActionHits.get(key);
+
+  if (!entry || now > entry.resetAt) {
+    socketActionHits.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+
+  entry.count += 1;
+  return entry.count <= max;
+}
+
+app.set('trust proxy', 1);
 app.use(cors(corsOptions));
-app.use(express.json());
+app.use(express.json({ limit: '100kb' }));
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  next();
+});
+
+function createRateLimiter({ windowMs, max, getKey }) {
+  const hits = new Map();
+
+  return (req, res, next) => {
+    const now = Date.now();
+    const key = getKey(req);
+    const entry = hits.get(key);
+
+    if (!entry || now > entry.resetAt) {
+      hits.set(key, { count: 1, resetAt: now + windowMs });
+      return next();
+    }
+
+    entry.count += 1;
+    if (entry.count > max) {
+      const retryAfterSeconds = Math.ceil((entry.resetAt - now) / 1000);
+      res.setHeader('Retry-After', String(Math.max(retryAfterSeconds, 1)));
+      return res.status(429).json({ error: 'Too many requests. Please try again later.' });
+    }
+
+    return next();
+  };
+}
+
+const apiLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 500,
+  getKey: (req) => `api:${req.ip || 'unknown'}`
+});
+
+const loginLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  getKey: (req) => {
+    const identifier = (req.body?.identifier || req.body?.email || '').trim().toLowerCase();
+    return `login:${req.ip || 'unknown'}:${identifier || 'none'}`;
+  }
+});
+
+app.use('/api', apiLimiter);
+
+function authenticateIsa(req, res, next) {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+  if (!token) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  try {
+    const decoded = jwt.verify(token, jwtSecret || 'dev_secret');
+    req.isa = decoded;
+    return next();
+  } catch (_error) {
+    return res.status(401).json({ error: 'Invalid token' });
+  }
+}
 
 const db = createDb();
 
@@ -198,6 +293,24 @@ function ensureLabSessionsSchema() {
   });
 }
 
+function ensureQueueIntegrity() {
+  const statements = [
+    `CREATE UNIQUE INDEX IF NOT EXISTS queue_items_active_student_queue_idx
+     ON queue_items (student_id, lab_session_id, queue_type)
+     WHERE status IN ('waiting', 'called')`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS queue_items_token_idx
+     ON queue_items (lab_session_id, queue_type, token_number)`
+  ];
+
+  statements.forEach((statement) => {
+    db.run(statement, (err) => {
+      if (err) {
+        console.error('Error ensuring queue integrity:', err.message || err);
+      }
+    });
+  });
+}
+
 function ensureDefaultLabSessions(callback) {
   const requiredLabNumbers = Array.from({ length: 12 }, (_, index) => index);
 
@@ -321,6 +434,242 @@ function broadcastOpenLabUpdate(labSessionId) {
       });
     }
   );
+}
+
+function dbQueryAsync(sql, params = []) {
+  return new Promise((resolve, reject) => {
+    if (typeof db.query !== 'function') {
+      reject(new Error('db.query is only available for PostgreSQL'));
+      return;
+    }
+
+    db.query(sql, params, (err, result) => {
+      if (err) {
+        reject(err);
+        return;
+      }
+      resolve(result);
+    });
+  });
+}
+
+async function withPgTransaction(work) {
+  await dbQueryAsync('BEGIN');
+  try {
+    const result = await work();
+    await dbQueryAsync('COMMIT');
+    return result;
+  } catch (error) {
+    try {
+      await dbQueryAsync('ROLLBACK');
+    } catch (rollbackError) {
+      console.error('PostgreSQL rollback failed:', rollbackError);
+    }
+    throw error;
+  }
+}
+
+function getQueueLockKey(queueType) {
+  if (queueType === 'entry') return 1;
+  if (queueType === 'labbook') return 2;
+  return 999;
+}
+
+function isUniqueViolation(err) {
+  return err?.code === '23505' || /unique/i.test(err?.message || '');
+}
+
+async function enqueueStudentPostgres(studentId, labSessionId, queueType) {
+  return withPgTransaction(async () => {
+    await dbQueryAsync(
+      'SELECT pg_advisory_xact_lock($1, $2)',
+      [labSessionId, getQueueLockKey(queueType)]
+    );
+
+    const existingResult = await dbQueryAsync(
+      `SELECT id
+       FROM queue_items
+       WHERE student_id = $1
+         AND lab_session_id = $2
+         AND queue_type = $3
+         AND status IN ('waiting', 'called')
+       LIMIT 1`,
+      [studentId, labSessionId, queueType]
+    );
+
+    if (existingResult.rows.length > 0) {
+      return { duplicate: true, queueItemId: existingResult.rows[0].id };
+    }
+
+    const insertResult = await dbQueryAsync(
+      `INSERT INTO queue_items (student_id, lab_session_id, queue_type, status, token_number, joined_at)
+       SELECT $1, $2, $3, 'waiting', COALESCE(MAX(token_number), 0) + 1, CURRENT_TIMESTAMP
+       FROM queue_items
+       WHERE lab_session_id = $2 AND queue_type = $3
+       RETURNING id, token_number`,
+      [studentId, labSessionId, queueType]
+    );
+
+    return { duplicate: false, queueItem: insertResult.rows[0] };
+  });
+}
+
+async function callNextStudentPostgres(labSessionId, queueType, isaId) {
+  const result = await dbQueryAsync(
+    `WITH next_item AS (
+       SELECT id
+       FROM queue_items
+       WHERE lab_session_id = $1
+         AND queue_type = $2
+         AND status = 'waiting'
+       ORDER BY joined_at ASC
+       LIMIT 1
+       FOR UPDATE SKIP LOCKED
+     ),
+     updated AS (
+       UPDATE queue_items qi
+       SET status = 'called',
+           called_at = CURRENT_TIMESTAMP,
+           isa_id = $3
+       FROM next_item
+       WHERE qi.id = next_item.id
+       RETURNING qi.id, qi.student_id
+     )
+     SELECT updated.id, updated.student_id, s.name
+     FROM updated
+     JOIN students s ON s.id = updated.student_id`,
+    [labSessionId, queueType, isaId]
+  );
+
+  return result.rows[0] || null;
+}
+
+async function callSelectedStudentPostgres(queueItemId, labSessionId, queueType, isaId) {
+  const result = await dbQueryAsync(
+    `WITH updated AS (
+       UPDATE queue_items
+       SET status = 'called',
+           called_at = CURRENT_TIMESTAMP,
+           isa_id = $4
+       WHERE id = $1
+         AND lab_session_id = $2
+         AND queue_type = $3
+         AND status = 'waiting'
+       RETURNING id, student_id
+     )
+     SELECT updated.id, updated.student_id, s.name
+     FROM updated
+     JOIN students s ON s.id = updated.student_id`,
+    [queueItemId, labSessionId, queueType, isaId]
+  );
+
+  return result.rows[0] || null;
+}
+
+async function markStudentPostgres(queueItemId, labSessionId, queueType, isaId, action) {
+  const status =
+    action === 'no_show' ? 'no_show'
+      : action === 'remove' ? 'removed'
+        : 'completed';
+
+  return withPgTransaction(async () => {
+    const updateResult = await dbQueryAsync(
+      `UPDATE queue_items
+       SET status = $4,
+           completed_at = CURRENT_TIMESTAMP
+       WHERE id = $1
+         AND queue_type = $2
+         AND lab_session_id = $3
+         AND status = 'called'
+       RETURNING id, student_id, lab_session_id`,
+      [queueItemId, queueType, labSessionId, status]
+    );
+
+    const queueItem = updateResult.rows[0];
+    if (!queueItem) {
+      return { notFound: true };
+    }
+
+    if (queueType === 'entry' && (action === 'present' || action === 'labbook_checked')) {
+      await dbQueryAsync(
+        `UPDATE attendance_records
+         SET checked_in_at = CURRENT_TIMESTAMP,
+             checked_in_by = $1,
+             admission_status = 'admitted'
+         WHERE student_id = $2 AND lab_session_id = $3`,
+        [isaId, queueItem.student_id, queueItem.lab_session_id]
+      );
+
+      const attendanceExists = await dbQueryAsync(
+        `SELECT id
+         FROM attendance_records
+         WHERE student_id = $1 AND lab_session_id = $2
+         LIMIT 1`,
+        [queueItem.student_id, queueItem.lab_session_id]
+      );
+
+      if (attendanceExists.rows.length === 0) {
+        await dbQueryAsync(
+          `INSERT INTO attendance_records (
+            student_id, lab_session_id, checked_in_at, checked_in_by, admission_status
+          )
+          VALUES ($1, $2, CURRENT_TIMESTAMP, $3, 'admitted')`,
+          [queueItem.student_id, queueItem.lab_session_id, isaId]
+        );
+      }
+
+      await dbQueryAsync(
+        'SELECT pg_advisory_xact_lock($1, $2)',
+        [queueItem.lab_session_id, getQueueLockKey('labbook')]
+      );
+
+      await dbQueryAsync(
+        `INSERT INTO queue_items (student_id, lab_session_id, queue_type, status, token_number, joined_at)
+         SELECT $1, $2, 'labbook', 'waiting', COALESCE(MAX(token_number), 0) + 1, CURRENT_TIMESTAMP
+         FROM queue_items
+         WHERE lab_session_id = $2 AND queue_type = 'labbook'`,
+        [queueItem.student_id, queueItem.lab_session_id]
+      );
+    } else if (queueType === 'labbook' && (action === 'present' || action === 'labbook_checked')) {
+      await dbQueryAsync(
+        `UPDATE attendance_records
+         SET labbook_checked_at = CURRENT_TIMESTAMP,
+             labbook_checked_by = $1,
+             check_status = 'checked',
+             marks = 5
+         WHERE student_id = $2 AND lab_session_id = $3`,
+        [isaId, queueItem.student_id, queueItem.lab_session_id]
+      );
+
+      const attendanceExists = await dbQueryAsync(
+        `SELECT id
+         FROM attendance_records
+         WHERE student_id = $1 AND lab_session_id = $2
+         LIMIT 1`,
+        [queueItem.student_id, queueItem.lab_session_id]
+      );
+
+      if (attendanceExists.rows.length === 0) {
+        await dbQueryAsync(
+          `INSERT INTO attendance_records (
+            student_id,
+            lab_session_id,
+            checked_in_at,
+            checked_in_by,
+            labbook_checked_at,
+            labbook_checked_by,
+            admission_status,
+            check_status,
+            marks
+          )
+          VALUES ($1, $2, CURRENT_TIMESTAMP, $3, CURRENT_TIMESTAMP, $3, 'admitted', 'checked', 5)`,
+          [queueItem.student_id, queueItem.lab_session_id, isaId]
+        );
+      }
+    }
+
+    return { notFound: false, queueItem, status };
+  });
 }
 
 // Helper: Get next token number
@@ -486,6 +835,31 @@ function broadcastCapacityUpdate(labSessionId) {
   });
 }
 
+io.use((socket, next) => {
+  const rawToken = socket.handshake?.auth?.token || socket.handshake?.headers?.authorization || '';
+  const token = rawToken.startsWith('Bearer ') ? rawToken.slice(7).trim() : String(rawToken).trim();
+
+  if (!token) {
+    socket.isa = null;
+    return next();
+  }
+
+  try {
+    socket.isa = jwt.verify(token, jwtSecret || 'dev_secret');
+    return next();
+  } catch (_error) {
+    return next(new Error('Unauthorized socket'));
+  }
+});
+
+function requireIsaSocket(socket) {
+  if (!socket.isa || !socket.isa.id) {
+    socket.emit('error', { message: 'Unauthorized', code: 'UNAUTHORIZED' });
+    return false;
+  }
+  return true;
+}
+
 // Socket.IO
 io.on('connection', (socket) => {
   console.log('🔌 Client connected:', socket.id);
@@ -505,8 +879,44 @@ io.on('connection', (socket) => {
   });
 
   socket.on('queue:join', (data) => {
+    if (!socketActionAllowed(socket, 'queue:join', 25, 60 * 1000)) {
+      socket.emit('error', { message: 'Too many requests', code: 'RATE_LIMITED' });
+      return;
+    }
+
     const { studentId, labSessionId, queueType } = data;
     console.log(`\n🎫 JOIN REQUEST:`, data);
+
+    if (db.isPostgres) {
+      enqueueStudentPostgres(studentId, labSessionId, queueType)
+        .then((result) => {
+          if (result.duplicate) {
+            console.log('âš ï¸ Student already in queue:', result.queueItemId);
+            socket.emit('error', {
+              message: 'You are already in this queue',
+              code: 'DUPLICATE_QUEUE'
+            });
+            return;
+          }
+
+          console.log(`âœ… Student joined! Queue Item ID: ${result.queueItem.id}`);
+          socket.emit('queue:joined', {
+            queueType,
+            success: true
+          });
+          broadcastQueueUpdate(labSessionId, queueType);
+          broadcastCapacityUpdate(labSessionId);
+        })
+        .catch((err) => {
+          console.error('âŒ Join error:', err);
+          const code = isUniqueViolation(err) ? 'DUPLICATE_QUEUE' : 'INSERT_FAILED';
+          const message = code === 'DUPLICATE_QUEUE'
+            ? 'You are already in this queue'
+            : `Failed to join queue: ${err.message}`;
+          socket.emit('error', { message, code });
+        });
+      return;
+    }
 
     db.get(
       `SELECT id, status FROM queue_items 
@@ -571,8 +981,44 @@ io.on('connection', (socket) => {
   });
 
   socket.on('queue:call_next', (data) => {
-    const { labSessionId, queueType, isaId } = data;
+    if (!requireIsaSocket(socket)) return;
+    if (!socketActionAllowed(socket, 'queue:call_next', 40, 60 * 1000)) {
+      socket.emit('error', { message: 'Too many requests', code: 'RATE_LIMITED' });
+      return;
+    }
+
+    const { labSessionId, queueType } = data;
+    const isaId = socket.isa.id;
     console.log(`📢 Calling next student: Lab ${labSessionId}, ${queueType}`);
+
+    if (db.isPostgres) {
+      callNextStudentPostgres(labSessionId, queueType, isaId)
+        .then((nextStudent) => {
+          if (!nextStudent) {
+            console.log('âš ï¸ No students in queue');
+            socket.emit('error', { message: 'No students in queue', code: 'EMPTY_QUEUE' });
+            return;
+          }
+
+          const studentInitials = nextStudent.name.split(' ').map((n) => n[0]).join('');
+          console.log(`âœ… Called: ${studentInitials}`);
+
+          io.to(`lab-${labSessionId}`).emit('queue:now_serving', {
+            labSessionId,
+            queueType,
+            studentName: nextStudent.name,
+            studentInitials,
+            queueItemId: nextStudent.id
+          });
+
+          broadcastQueueUpdate(labSessionId, queueType);
+        })
+        .catch((err) => {
+          console.error('âŒ Call error:', err);
+          socket.emit('error', { message: 'Failed to call next student', code: 'CALL_FAILED' });
+        });
+      return;
+    }
 
     calculateQueuePositions(labSessionId, queueType, (err, queue) => {
       if (err || queue.length === 0) {
@@ -611,8 +1057,44 @@ io.on('connection', (socket) => {
   });
 
   socket.on('queue:call_student', (data) => {
-    const { labSessionId, queueType, isaId, queueItemId } = data;
+    if (!requireIsaSocket(socket)) return;
+    if (!socketActionAllowed(socket, 'queue:call_student', 40, 60 * 1000)) {
+      socket.emit('error', { message: 'Too many requests', code: 'RATE_LIMITED' });
+      return;
+    }
+
+    const { labSessionId, queueType, queueItemId } = data;
+    const isaId = socket.isa.id;
     console.log(`Calling selected student: Lab ${labSessionId}, ${queueType}, Item ${queueItemId}`);
+
+    if (db.isPostgres) {
+      callSelectedStudentPostgres(queueItemId, labSessionId, queueType, isaId)
+        .then((queueItem) => {
+          if (!queueItem) {
+            console.error('Selected queue item not found');
+            socket.emit('error', { message: 'Selected student not found', code: 'NOT_FOUND' });
+            return;
+          }
+
+          const studentInitials = queueItem.name.split(' ').map((n) => n[0]).join('');
+          console.log(`Called selected: ${studentInitials}`);
+
+          io.to(`lab-${labSessionId}`).emit('queue:now_serving', {
+            labSessionId,
+            queueType,
+            studentName: queueItem.name,
+            studentInitials,
+            queueItemId: queueItem.id
+          });
+
+          broadcastQueueUpdate(labSessionId, queueType);
+        })
+        .catch((err) => {
+          console.error('Call selected error:', err);
+          socket.emit('error', { message: 'Failed to call selected student', code: 'CALL_FAILED' });
+        });
+      return;
+    }
 
     db.get(
       `SELECT qi.*, s.name 
@@ -626,12 +1108,12 @@ io.on('connection', (socket) => {
       [queueItemId, labSessionId, queueType],
       (err, queueItem) => {
         if (err || !queueItem) {
-          console.error('❌ Selected queue item not found');
+          console.error('Selected queue item not found');
           socket.emit('error', { message: 'Selected student not found', code: 'NOT_FOUND' });
           return;
         }
 
-        const studentInitials = queueItem.name.split(' ').map(n => n[0]).join('');
+        const studentInitials = queueItem.name.split(' ').map((n) => n[0]).join('');
         const studentName = queueItem.name;
 
         db.run(
@@ -639,9 +1121,9 @@ io.on('connection', (socket) => {
            SET status = 'called', called_at = CURRENT_TIMESTAMP, isa_id = ?
            WHERE id = ?`,
           [isaId, queueItem.id],
-          (err) => {
-            if (err) {
-              console.error('❌ Call selected error:', err);
+          (updateErr) => {
+            if (updateErr) {
+              console.error('Call selected error:', updateErr);
               return;
             }
 
@@ -663,11 +1145,46 @@ io.on('connection', (socket) => {
   });
 
   socket.on('queue:mark_student', (data) => {
-    const { queueType, queueItemId, labSessionId, action, isaId } = data;
+    if (!requireIsaSocket(socket)) return;
+    if (!socketActionAllowed(socket, 'queue:mark_student', 80, 60 * 1000)) {
+      socket.emit('error', { message: 'Too many requests', code: 'RATE_LIMITED' });
+      return;
+    }
+
+    const { queueType, queueItemId, labSessionId, action } = data;
+    const isaId = socket.isa.id;
     console.log(`\n✏️ MARK STUDENT REQUEST:`);
     console.log(`   Queue Item ID: ${queueItemId}`);
     console.log(`   Queue: ${queueType}`);
     console.log(`   Action: ${action}`);
+
+    if (db.isPostgres) {
+      markStudentPostgres(queueItemId, labSessionId, queueType, isaId, action)
+        .then((result) => {
+          if (result.notFound) {
+            console.error('Queue item not found');
+            socket.emit('error', { message: 'Student not found', code: 'NOT_FOUND' });
+            return;
+          }
+
+          console.log(`Updated to: ${result.status}`);
+
+          if (queueType === 'entry' && (action === 'present' || action === 'labbook_checked')) {
+            broadcastQueueUpdate(labSessionId, 'entry');
+            broadcastQueueUpdate(labSessionId, 'labbook');
+            broadcastCapacityUpdate(labSessionId);
+            return;
+          }
+
+          broadcastQueueUpdate(labSessionId, queueType);
+          broadcastCapacityUpdate(labSessionId);
+        })
+        .catch((err) => {
+          console.error('Mark error:', err);
+          socket.emit('error', { message: 'Failed to update student status', code: 'MARK_FAILED' });
+        });
+      return;
+    }
 
     db.get(
       `SELECT qi.*, s.name 
@@ -834,6 +1351,11 @@ io.on('connection', (socket) => {
   });
 
   socket.on('disconnect', () => {
+    for (const key of socketActionHits.keys()) {
+      if (key.startsWith(`${socket.id}:`)) {
+        socketActionHits.delete(key);
+      }
+    }
     console.log('🔌 Client disconnected:', socket.id);
   });
 });
@@ -843,6 +1365,7 @@ io.on('connection', (socket) => {
 ensureCoreSchema(() => {
   ensureStudentsSchema();
   ensureLabSessionsSchema();
+  ensureQueueIntegrity();
 });
 
 app.get('/api', (req, res) => {
@@ -857,11 +1380,11 @@ app.get('/health', (req, res) => {
   res.status(200).send('ok');
 });
 
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', loginLimiter, async (req, res) => {
   const { identifier, email, password } = req.body;
   const loginId = (identifier || email || '').trim();
   const loginPassword = (password || '').trim();
-  console.log('🔐 Login attempt:', loginId);
+  console.log('🔐 Login attempt received');
 
   if (!loginId || !loginPassword) {
     return res.status(400).json({ error: 'Username and password are required' });
@@ -877,7 +1400,7 @@ app.post('/api/auth/login', async (req, res) => {
       }
 
       if (!isa) {
-        console.warn(`Login failed: user not found for identifier "${loginId}"`);
+        console.warn('Login failed: user not found');
         return res.status(401).json({ error: 'Invalid credentials' });
       }
 
@@ -916,16 +1439,49 @@ app.post('/api/auth/login', async (req, res) => {
         return res.status(401).json({ error: 'Invalid credentials' });
       }
 
-      const token = jwt.sign({ id: isa.id, email: isa.email }, process.env.JWT_SECRET || 'dev_secret', { expiresIn: '8h' });
+      const token = jwt.sign({ id: isa.id, email: isa.email }, jwtSecret || 'dev_secret', { expiresIn: '8h' });
       res.json({ token, isa: { id: isa.id, name: isa.name, email: isa.email } });
+    }
+  );
+});
+
+app.get('/api/auth/me', authenticateIsa, (req, res) => {
+  db.get(
+    'SELECT id, name, email, is_active FROM isas WHERE id = ? LIMIT 1',
+    [req.isa.id],
+    (err, isa) => {
+      if (err) {
+        return res.status(500).json({ error: 'Unable to validate session' });
+      }
+
+      if (!isa) {
+        return res.status(401).json({ error: 'Invalid token' });
+      }
+
+      const activeValue = isa.is_active;
+      const isActive = (
+        activeValue === true ||
+        activeValue === 1 ||
+        activeValue === '1' ||
+        activeValue === 't' ||
+        activeValue === 'true'
+      );
+
+      if (!isActive) {
+        return res.status(401).json({ error: 'Account inactive' });
+      }
+
+      return res.json({ isa: { id: isa.id, name: isa.name, email: isa.email } });
     }
   );
 });
 
 app.get('/api/students', (req, res) => {
   const { search, limit = 50, offset = 0 } = req.query;
+  const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 200);
+  const safeOffset = Math.max(parseInt(offset, 10) || 0, 0);
   
-  let query = 'SELECT * FROM students';
+  let query = 'SELECT id, student_id, name FROM students';
   let params = [];
   
   if (search) {
@@ -934,7 +1490,7 @@ app.get('/api/students', (req, res) => {
   }
   
   query += ' ORDER BY name LIMIT ? OFFSET ?';
-  params.push(parseInt(limit), parseInt(offset));
+  params.push(safeLimit, safeOffset);
   
   db.all(query, params, (err, students) => {
     if (err) return res.status(500).json({ error: err.message });
@@ -981,7 +1537,7 @@ app.get('/api/lab-sessions/open', (req, res) => {
   );
 });
 
-app.post('/api/lab-sessions/open', (req, res) => {
+app.post('/api/lab-sessions/open', authenticateIsa, (req, res) => {
   const { labSessionId } = req.body;
   if (!labSessionId) {
     return res.status(400).json({ error: 'labSessionId is required' });
@@ -1004,7 +1560,7 @@ app.post('/api/lab-sessions/open', (req, res) => {
   });
 });
 
-app.get('/api/attendance/:sessionId', (req, res) => {
+app.get('/api/attendance/:sessionId', authenticateIsa, (req, res) => {
   const query = `
     SELECT 
       ar.*,
@@ -1023,7 +1579,7 @@ app.get('/api/attendance/:sessionId', (req, res) => {
   });
 });
 
-app.patch('/api/attendance/:id/marks', (req, res) => {
+app.patch('/api/attendance/:id/marks', authenticateIsa, (req, res) => {
   const { marks } = req.body;
   const normalizedMarks = Math.max(0, Math.min(5, parseFloat(marks) || 0));
   
@@ -1037,7 +1593,7 @@ app.patch('/api/attendance/:id/marks', (req, res) => {
   );
 });
 
-app.patch('/api/points-summary/marks', (req, res) => {
+app.patch('/api/points-summary/marks', authenticateIsa, (req, res) => {
   const { studentId, labNumber, marks } = req.body;
   const normalizedMarks = Math.max(0, Math.min(5, parseFloat(marks) || 0));
   const normalizedStudentId = parseInt(studentId, 10);
@@ -1098,7 +1654,7 @@ app.patch('/api/points-summary/marks', (req, res) => {
   );
 });
 
-app.patch('/api/points-summary/topic-proposal', (req, res) => {
+app.patch('/api/points-summary/topic-proposal', authenticateIsa, (req, res) => {
   const { studentId, marks } = req.body;
   const normalizedStudentId = parseInt(studentId, 10);
   const normalizedMarks = Math.max(0, Math.min(5, parseFloat(marks) || 0));
@@ -1117,7 +1673,7 @@ app.patch('/api/points-summary/topic-proposal', (req, res) => {
   );
 });
 
-app.patch('/api/points-summary/research-paper', (req, res) => {
+app.patch('/api/points-summary/research-paper', authenticateIsa, (req, res) => {
   const { studentId, marks } = req.body;
   const normalizedStudentId = parseInt(studentId, 10);
   const normalizedMarks = Math.max(0, Math.min(5, parseFloat(marks) || 0));
@@ -1136,7 +1692,7 @@ app.patch('/api/points-summary/research-paper', (req, res) => {
   );
 });
 
-app.patch('/api/attendance/:id/status', (req, res) => {
+app.patch('/api/attendance/:id/status', authenticateIsa, (req, res) => {
   const { admission_status, check_status } = req.body;
   
   let updates = [];
@@ -1166,7 +1722,7 @@ app.patch('/api/attendance/:id/status', (req, res) => {
     );
   });
 
-app.get('/api/points-summary', (req, res) => {
+app.get('/api/points-summary', authenticateIsa, (req, res) => {
   const query = `
     SELECT 
       ar.id as record_id,
@@ -1243,7 +1799,7 @@ app.get('/api/points-summary', (req, res) => {
   });
 });
 
-app.post('/api/attendance/export', async (req, res) => {
+app.post('/api/attendance/export', authenticateIsa, async (req, res) => {
   const { labSessionId } = req.body;
 
   const query = `
