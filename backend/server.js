@@ -1506,7 +1506,7 @@ app.get('/api/auth/me', authenticateIsa, (req, res) => {
 
 app.get('/api/students', (req, res) => {
   const { search, limit = 50, offset = 0 } = req.query;
-  const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 200);
+  const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 50, 1), 500);
   const safeOffset = Math.max(parseInt(offset, 10) || 0, 0);
   
   let query = 'SELECT id, student_id, name FROM students';
